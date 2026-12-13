@@ -220,12 +220,14 @@ Tokens include input, output, cache writes and cache reads. Claude Code and Open
 - **Codex limits.** The collector skips copies of a parent session’s readings in subagents and model-specific limits such as Spark. A drop of at least three percentage points within the same window needs a second low reading at least ten minutes later to confirm a reset.
 - **Claude limits.** The built-in reader uses [the statusline cache](#set-up-claude-code) at `~/.claude/statusline/.usage-cache.json`. An idle session can write an older reading over a newer one. A custom statusline that tracks the last reading per session (`week.seen`) can report a reset immediately. Otherwise the reader waits for a second low reading at least ten minutes later, with no intervening higher reading.
 - **Plugin evals.** Each `claude plugin eval` session has its own config folder. Agent Usage reads results from `evals/results` or the folder the plugin manifest specifies. It counts costs under the plugin’s project. Tokens require a retained trace (`--keep-temp`) and stay in history once read. Look under **Machines → Plugin evals**. Results written elsewhere with `--output-dir` are outside the scan.
-- **Other machines.** Herdr runs the same collector with `sh` and `node` on each connected machine, reusing a copy in `~/.cache/herdr-agent-usage`. A machine that fails or lacks Node.js appears as unreachable.
+- **Other machines.** Herdr runs the same collector with `sh` and `node` on each connected machine, reusing a copy in `~/.cache/herdr-agent-usage`. A machine that fails, lacks Node.js or takes longer than 120 seconds appears as **unreachable**. The timeout includes copying the collector.
 - **Devcontainers.** Docker discovery is on by default for Claude Code and Codex. The project includes its containers’ usage. If Docker fails, **Machines** shows the error. Change discovery in [Collection](#collection).
 - **History.** Each machine keeps daily totals and window readings in `~/.local/state/herdr-usage/` so usage can outlive the transcripts. Copilot months are in `copilot.json`. Antigravity totals in `agy.json` use conversation IDs so a project identified later counts only once. If part of a transcript disappears, Agent Usage keeps the saved daily total for that conversation and model. Older totals without IDs are preserved. Agent Usage can’t reliably repair duplicates in those totals.
 - **Codex prices.** Each refresh applies the dated `CODEX_PRICES` table in `collect.mjs` to saved usage, including past GPT-6.3 Astra sessions. A missing model shows “no price”.
 
-The full dashboard refreshes every five minutes while open and Herdr is active, or every two minutes while an agent is working.
+On the first scan, the dashboard shows local figures as soon as they are ready and adds other machines as they reply. **Partial** means the totals can still change. Look under **Machines** to see which ones are still reading. If this computer fails to answer within 120 seconds, use **Try again**.
+
+On refresh, the previous complete figures stay visible until the scan finishes. If those figures no longer match your agent selection, the dashboard shows partial results as on the first scan. The full dashboard refreshes every five minutes while open and Herdr is active, or every two minutes while an agent is working.
 
 ### How automatic model classification works
 

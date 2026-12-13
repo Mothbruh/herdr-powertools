@@ -21,5 +21,9 @@ export function events() {
   const jobs = [];
   // sleep() as Herdr's: a later turn, not a promise job (the mods wait cx.sleep(0) in tasks).
   const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); }, sleep(ms = 0) { return new Promise(resolve => setTimeout(resolve, ms)); } };
+  cx.timer = { after(ms, fn) {
+    const timer = setTimeout(() => fn(cx), ms);
+    return { cancel: () => clearTimeout(timer) };
+  } };
   return { cx, async settle() { while (jobs.length) await Promise.all(jobs.splice(0)); } };
 }

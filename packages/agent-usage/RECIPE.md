@@ -22,6 +22,8 @@ By default, click the widget or press Cmd+Shift+U to open the dashboard. Use 1 t
 
 Show the next forecast to run dry in the widget footer. Keep exhausted bars at 100%. Leave the forecast blank if all are dry. Hover a row to preview its reading and restore the summary on exit. When all readings are fresh, comfortable and without a surge, use “both will last” or “all will last”. Keep the working count and refresh button at the right. Only working agents increase the count and shorten the refresh interval.
 
+Start all machines together and give each 120 seconds including remote setup. On first load, show local figures as soon as possible and add replies as they arrive. Mark totals **Partial** while waiting. On refresh, keep the previous compatible figures visible. Mark timed-out machines unreachable and offer **Try again** for a local failure. Ignore late replies. Save and publish only the final figures.
+
 While Herdr is active, refresh the dashboard every five minutes, or every two while an agent works. Publish results to the widget. Poll local Claude and Copilot caches and imported files every minute, Codex every five. The widget’s refresh button requests an immediate local poll. Treat 0% as a reading. Show **Awaiting reading** after the last known window expires.
 
 **Settings** opens Agent Usage inside Power Tools Settings. If the integrated section is unavailable, open the same tabs in a standalone dialog. Tab and Shift-Tab move focus. Enter or Space activates a control. Escape backs out of setup or confirmation before closing Settings.

@@ -1,3 +1,4 @@
+import { runRemote } from "./remote-run.js";
 import * as mode from "./usage-mode.js";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import * as reduce from "./reduce.js";
 import { HOUR_MS, WEEK_MS } from "./pace.js";
 import { byDanger, limitBlock, verdict, widgetRows } from "./limits.js";
 import * as rules from "./model-rules.js";
-import { mergeAgy, codexFiveHour, settingsSources, POLL_SOURCES, quotaPrefs, collectionKey, quotaFlags, subscriptionName, linkedViewAt } from "./subscriptions.js";
+import { beginCheck, mergeAgy, codexFiveHour, settingsSources, POLL_SOURCES, quotaPrefs, collectionKey, quotaFlags, subscriptionName, linkedViewAt } from "./subscriptions.js";
 
 const source = name => new URL(name, import.meta.url);
 const dashboard = "agent-usage.limits";
@@ -255,4 +256,185 @@ test("a fast mode round trip invalidates remote preparation and pending full res
     assert.equal(mod.snap, undefined);
     assert.deepEqual([remote, saves, published], [0, 0, 0]);
   }
+});
+
+// Let the test deliver each reply and fire the dashboard deadline independently
+// of exec's timeout. No wall clock waits or real machines.
+function dashboardScan(names, state = {}, readTextFile = async () => "collector") {
+  const { cx, settle } = events();
+  const calls = [], saved = [], published = [], timers = new Set();
+  cx.timer.after = (ms, fire) => {
+    const timer = { ms, fire };
+    timers.add(timer);
+    return { cancel: () => timers.delete(timer) };
+  };
+  cx.sleep = async () => {};
+  const exec = (command, args, options) => new Promise(resolve => {
+    calls.push({ machine: options.on ?? null, command, args, resolve });
+  });
+  const shared = key => state[key];
+  const mod = view(source("main.js"), { ...panel, ...reduce, ...rules, seenList: rules.seen, byDanger, limitBlock,
+    shared, setShared: (key, value) => { state[key] = value; }, checking: () => false,
+    appHome: () => "/fixture", machines: () => names.map(name => ({ name, layout: "ready" })),
+    exec, runRemote, beginCheck, readTextFile, publishLimits: s => published.push(s) });
+  Object.assign(mod, { version: 0, pending: new Set(), shapes: new Map(), folds: {}, save: async s => saved.push(s) });
+  const expire = () => {
+    assert.equal(timers.size, 1);
+    const [timer] = timers;
+    assert.equal(timer.ms, 120_000);
+    timer.fire(cx);
+  };
+  return { mod, cx, settle, calls, saved, published, timers, expire, shared };
+}
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+function usage(tokens) {
+  const d = new Date();
+  const day = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+  const rows = [{ agent: "claude", project: "/demo/app", model: "claude", d: day, in: tokens }];
+  return { code: 0, stdout: JSON.stringify({ rows }) };
+}
+
+test("a cold dashboard shows replies progressively and saves only after the remaining machines time out", async () => {
+  const state = { "agent-usage.agyQuotaNetwork": true };
+  const names = ["works", "missing", "stuck", "copying"];
+  const { mod, cx, calls, saved, published, timers, expire } = dashboardScan(names, state);
+  const job = mod.collect(cx);
+  await turn();
+  await mod.collect(cx);
+  assert.deepEqual(calls.map(c => c.machine), [null, ...names]);
+  calls[0].resolve(usage(10));
+  calls[2].resolve({ code: 127, stderr: "node: not found" });
+  calls[4].resolve({ code: 97 });
+  await turn();
+  assert.equal(mod.snap.ranges.week.T, 10);
+  assert.equal(mod.waiting, 3);
+  assert.equal(mod.partial, true);
+  assert.equal(mod.snap.machines[1].error, "node: not found");
+  assert.equal(mod.snap.machines[2].pending, true);
+  assert.equal(calls[5].machine, "copying");
+  mod.fold("claude", cx);
+  calls[1].resolve(usage(20));
+  await turn();
+  assert.equal(mod.snap.ranges.week.T, 30);
+  assert.equal(mod.waiting, 2);
+  assert.equal(mod.busy, true);
+  assert.deepEqual([saved.length, published.length], [0, 0]);
+  assert.equal(state["agent-usage.models"], undefined);
+  expire();
+  await job;
+  assert.equal(mod.failed, null);
+  assert.equal(mod.busy, false);
+  assert.equal(mod.partial, false);
+  assert.equal(timers.size, 0);
+  assert.equal(mod.snap.folds.claude, true);
+  assert.equal(mod.snap.ranges.week.T, 30);
+  assert.deepEqual(Array.from(mod.snap.machines, m => m.ok), [true, false, false, false]);
+  assert.match(mod.snap.machines[2].error, /timed out/);
+  assert.equal(state["agent-usage.onlineChecks"].find(c => c.host === "stuck").ok, false);
+  assert.deepEqual([saved.length, published.length], [1, 1]);
+
+  const previous = mod.snap;
+  const refresh = mod.collect(cx);
+  await turn();
+  calls[6].resolve(usage(50));
+  calls[3].resolve(usage(900));
+  calls[5].resolve({ code: 0 });
+  await turn();
+  assert.equal(calls.length, 11, "a late copy must not rename or launch the file");
+  assert.equal(mod.snap, previous);
+  assert.equal(mod.waiting, 4);
+  assert.equal(state["agent-usage.onlineChecks"].find(c => c.host === "stuck").ok, undefined);
+  for (const call of calls.slice(7)) call.resolve(usage(1));
+  await refresh;
+  assert.equal(mod.snap.ranges.week.T, 54);
+  assert.deepEqual([saved.length, published.length, timers.size], [2, 2, 0]);
+});
+
+test("remote replies cannot stand in for the local document, and a local timeout permits retry", async () => {
+  const { mod, cx, calls, saved, published, timers, expire } = dashboardScan(["fast"]);
+  const job = mod.collect(cx);
+  await turn();
+  calls[1].resolve(usage(80));
+  await turn();
+  assert.equal(mod.snap, undefined);
+  expire();
+  await job;
+  assert.match(mod.failed, /timed out/);
+  assert.equal(mod.busy, false);
+  assert.deepEqual([saved.length, published.length], [0, 0]);
+  const retry = mod.collect(cx);
+  await turn();
+  calls[0].resolve(usage(900));
+  calls[3].resolve(usage(5));
+  calls[2].resolve(usage(10));
+  await retry;
+  assert.equal(mod.failed, null);
+  assert.equal(mod.snap.ranges.week.T, 15);
+  assert.deepEqual([saved.length, published.length, timers.size], [1, 1, 0]);
+});
+
+test("changing agents wakes a stalled collection and discards the preview", async () => {
+  const state = {};
+  const { mod, cx, settle, calls, saved, published, timers, shared } = dashboardScan(["stuck"], state);
+  const job = mod.collect(cx);
+  calls[0].resolve(usage(10));
+  await turn();
+  assert.equal(mod.partial, true);
+  state["agent-usage.claude"] = false;
+  mod.followSettings(cx, agentsOn(shared));
+  await settle();
+  await job;
+  calls[1].resolve(usage(100));
+  await turn();
+  assert.equal(mod.busy, false);
+  assert.equal(mod.snap, null);
+  assert.deepEqual([saved.length, published.length, timers.size], [0, 0, 0]);
+});
+
+test("the deadline includes reading the remote script and a late read cannot start a copy", async () => {
+  let release;
+  const script = new Promise(resolve => { release = resolve; });
+  const { mod, cx, calls, saved, expire } = dashboardScan(["slow"], {}, () => script);
+  const job = mod.collect(cx);
+  calls[0].resolve(usage(42));
+  await turn();
+  expire();
+  await job;
+  release("collector");
+  await turn();
+  assert.equal(calls.length, 1);
+  assert.equal(saved.length, 1);
+  assert.equal(mod.snap.ranges.week.T, 42);
+  assert.match(mod.snap.machines[0].error, /timed out/);
+});
+
+test("a local failure keeps the last snapshot and releases refresh without waiting for remotes", async () => {
+  const { mod, cx, calls, saved, published, timers } = dashboardScan(["stuck"]);
+  const previous = mod.snap = { weeks: {}, ranges: { week: { T: 90 } } };
+  const job = mod.collect(cx);
+  await turn();
+  calls[0].resolve({ code: 1, stderr: "collector failed" });
+  await job;
+  assert.equal(mod.failed, "collector failed");
+  assert.equal(mod.busy, false);
+  assert.equal(mod.snap, previous);
+  assert.deepEqual([saved.length, published.length, timers.size], [0, 0, 0]);
+});
+
+test("eight remote machines leave room for the Models list in the three-column dashboard", () => {
+  const { mod } = dashboardScan([]);
+  mod.dims = { width: 1280, height: 500 };
+  mod.reading = () => ({ waiting: [], rulers: [], weeks: {}, verdicts: [] });
+  mod.weekly = () => [];
+  mod.snap = { machines: [] };
+  const lower = mod.fit().lower;
+  mod.snap.machines = Array.from({ length: 8 }, (_, i) => ({ name: String(i), pending: true }));
+  assert.equal(mod.fit().lower, lower + 4 * 20);
+  const rv = { machines: [{ m: "0", box: "app" }] };
+  assert.equal(mod.fit(rv).lower, lower + 5 * 20);
+  mod.folds["machine:0"] = true;
+  assert.equal(mod.fit(rv).lower, lower + 4 * 20);
+  mod.dims.width = 880;
+  assert.equal(mod.fit().lower, lower);
 });

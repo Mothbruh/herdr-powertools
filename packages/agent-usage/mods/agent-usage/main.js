@@ -73,6 +73,7 @@ const EVERY = 5 * 60_000;
 const EVERY_BUSY = 2 * 60_000;
 const TICK = 30_000;
 const COLLECT_TIMEOUT = 120_000;
+const COLLECT_EXPIRED = `Usage collection timed out after ${COLLECT_TIMEOUT / 1000} seconds`;
 // A Claude reading older than this says its time; older than STALE_DIM it is drawn dim.
 const STALE_SAY = 30 * 60_000;
 const STALE_DIM = 6 * HOUR_MS;
@@ -251,6 +252,96 @@ function sparkPath(raw) {
 // The five steps of a heat map, faint to full.
 const STEPS = [0.22, 0.4, 0.58, 0.78, 1];
 
+// Own the reply queue outside the suspended collect() task. A reply can arrive
+// while an earlier batch is being reduced, or long after its deadline.
+function startCollection(cx, view) {
+  const t0 = Date.now();
+  const on = agentsOn(shared);
+  const prefs = quotaPrefs(shared);
+  const selection = collectionKey(on, prefs);
+  const rules = modelRules(), prices = modelPrices();
+  const sig = rulesSig(rules, prices);
+  const withDevcontainers = collectDevcontainers();
+  let cancelled = false;
+  const current = () => !cancelled && view.active() && selection === currentKey(agentsOn(shared)) && sig === rulesNow();
+  const checks = new Map();
+  const startChecks = machine => {
+    const agy = prefs.online && on.includes("agy") && beginCheck(shared, setShared, "agy", machine);
+    const copilot = prefs.copilotOnline && on.includes("copilot") && beginCheck(shared, setShared, "copilot", machine);
+    if (agy || copilot) checks.set(machine, limits => {
+      if (agy) agy(limits?.agy);
+      if (copilot) copilot(limits?.copilotOnline);
+    });
+  };
+  const pending = new Set([null]);
+  const dir = HERE();
+  // Align remote days and hours with the local history.
+  const tz = view.localTz ?? null;
+  const flags = [...(withDevcontainers ? [] : ["--no-devcontainers"]), ...AGENT_IDS.filter((a) => !on.includes(a)).map((a) => `--no-${a}`), ...quotaFlags(on, prefs)];
+  const others = machines().filter(m => m.name !== null);
+  const answers = new Map();
+  const ready = [];
+  let wake, script;
+  // All machines start together. One timer bounds each outstanding read, including
+  // the shared script read, every copy step and the final run. exec can outlive it.
+  const expired = () => Date.now() - t0 >= COLLECT_TIMEOUT;
+  const finish = (machine, r, error) => {
+    if (!pending.delete(machine)) return;
+    ready.push({ machine, r, error: expired() ? COLLECT_EXPIRED : error });
+    wake?.();
+    wake = null;
+  };
+  const deadline = cx.timer.after(COLLECT_TIMEOUT, () => {
+    for (const m of pending) finish(m, null, COLLECT_EXPIRED);
+  });
+  const read = async machine => {
+    const live = () => pending.has(machine) && !expired() && current();
+    try {
+      let r;
+      if (machine === null) {
+        startChecks(null);
+        r = await exec("node", [`${dir}/collect.mjs`, ...flags], { timeout: COLLECT_TIMEOUT });
+      } else {
+        script ??= readTextFile(`${dir}/collect.mjs`);
+        const text = await script;
+        if (!live()) return finish(machine, null, "cancelled");
+        startChecks(machine);
+        r = await runRemote(exec, machine, text, [...flags, "--no-quotas"], {
+          tz, timeout: COLLECT_TIMEOUT, current: live,
+        });
+      }
+      finish(machine, r);
+    } catch (e) { finish(machine, null, String(e?.message ?? e)); }
+  };
+  read(null);
+  for (const m of others) {
+    if (m.layout !== "ready") answers.set(m.name, { error: "unreachable" });
+    else { pending.add(m.name); read(m.name); }
+  }
+  return {
+    selection, sig, current, on, prefs, rules, prices, withDevcontainers, t0,
+    others, answers, pending, ready, checks,
+    wait() { return new Promise(resolve => { wake = resolve; }); },
+    cancel() { cancelled = true; wake?.(); },
+    stop() {
+      pending.clear();
+      deadline.cancel();
+      wake = script = null;
+      ready.length = 0;
+      answers.clear();
+    },
+  };
+}
+
+function parseAnswer(r, error = null) {
+  if (error != null) return { error: error || "Collection failed" };
+  if (r.code !== 0) return { error: (r.stderr ?? "").trim().split("\n")[0] || `exit code ${r.code}` };
+  try {
+    const doc = JSON.parse(r.stdout);
+    return Array.isArray(doc?.rows) ? { doc, error: null } : { error: "unreadable answer: missing rows" };
+  } catch (e) { return { error: `unreadable answer: ${e.message}` }; }
+}
+
 // ---------------------------------------------------------------- the view
 
 // Copies of this mod share a module. Only live views are registered here.
@@ -331,6 +422,8 @@ export default class Usage extends View {
     this.linkSig = null;
     this.paint = null;      // palette(): { key, colors }
     this.busy = false;
+    this.waiting = 0;
+    this.partial = false;
     this.triedAgents = currentKey(agentsOn(shared));
     this.failed = null;
     this.hoverAt = null;    // a time on a chart, of hoverAgent's
@@ -417,6 +510,7 @@ export default class Usage extends View {
 
   close() {
     this.closing = true;
+    this.scan?.cancel();
     if (this.glance && sidebar === this.glance) {
       this.glance.stop();
       sidebar = null;
@@ -496,147 +590,145 @@ export default class Usage extends View {
     this.busy = true;
     this.failed = null;
     cx.notify();
-    const t0 = Date.now();
-    const on = agentsOn(shared);
-    const prefs = quotaPrefs(shared);
-    const selection = this.triedAgents = collectionKey(on, prefs);
-    const current = () => this.active() && selection === currentKey(agentsOn(shared));
-    const checks = new Map();
-    const startChecks = machine => {
-      const agy = prefs.online && on.includes("agy") && beginCheck(shared, setShared, "agy", machine);
-      const copilot = prefs.copilotOnline && on.includes("copilot") && beginCheck(shared, setShared, "copilot", machine);
-      if (agy || copilot) checks.set(machine, limits => {
-        if (agy) agy(limits?.agy);
-        if (copilot) copilot(limits?.copilotOnline);
-      });
-    };
+    let scan;
     try {
-      const dir = HERE();
-      const tz = this.localTz ?? null;
-      const withDevcontainers = collectDevcontainers();
-      const rules = modelRules(), prices = modelPrices();
-      const flags = [...(withDevcontainers ? [] : ["--no-devcontainers"]), ...AGENT_IDS.filter((a) => !on.includes(a)).map((a) => `--no-${a}`), ...quotaFlags(on, prefs)];
-      startChecks(null);
-      const local = exec("node", [`${dir}/collect.mjs`, ...flags], { timeout: COLLECT_TIMEOUT })
-        .then((r) => ({ machine: null, r }), (e) => ({ machine: null, error: String(e?.message ?? e) }));
-      // The other machines' rows are given this Mac's time zone (TZ), so their days and hours
-      // line up with these. Their history is kept there, in their own state folder.
-      const others = machines().filter((m) => m.name !== null);
-      let script = null;
-      const remote = others.map(async (m) => {
-        if (m.layout !== "ready") return { machine: m.name, error: "unreachable" };
-        try {
-          script ??= readTextFile(`${dir}/collect.mjs`);
-          const text = await script;
-          if (!current()) return { machine: m.name, error: "cancelled" };
-          startChecks(m.name);
-          const r = await runRemote(exec, m.name, text, [...flags, "--no-quotas"], {
-            tz, timeout: COLLECT_TIMEOUT, current,
-          });
-          return { machine: m.name, r };
-        } catch (e) { return { machine: m.name, error: String(e?.message ?? e) }; }
-      });
-      const answers = await Promise.all([local, ...remote]);
-      if (!current()) return;
-      const tRun = Date.now();
-      const docs = [];
-      const status = [];
-      let failed = null;
-      for (const a of answers) {
-        let doc = null, error = a.error ?? null;
-        if (!error && a.r.code !== 0) error = (a.r.stderr || `exit code ${a.r.code}`).trim().split("\n")[0];
-        if (!error) { try { doc = JSON.parse(a.r.stdout); } catch (e) { error = `unreadable answer: ${e.message}`; } }
-        checks.get(a.machine)?.(doc?.limits);
-        checks.delete(a.machine);
-        await cx.sleep(0);
-        if (!this.active()) return;
-        if (doc) docs.push({ machine: a.machine, doc });
-        if (a.machine === null) { if (error) failed = error; }
-        else status.push({ name: a.machine, ok: Boolean(doc), error });
+      scan = this.scan = startCollection(cx, this);
+      this.triedAgents = scan.selection;
+      const { pending, ready, checks, current, answers, others } = scan;
+      // Reduce in one task, in machine order even if the local answer arrives last.
+      // Keep compatible figures steady on refresh. On first load, group replies
+      // that arrive together so we don't rebuild the charts for every machine.
+      const preview = !this.matches(scan.on, scan.prefs);
+      while (current() && (pending.size || ready.length)) {
+        if (!ready.length) await scan.wait();
+        if (!current()) return;
+        if (preview && pending.size && !pending.has(null)) await cx.sleep(100);
+        const tRun = Date.now();
+        while (ready.length) {
+          const { machine, r, error } = ready.shift();
+          if (!current()) return;
+          const answer = parseAnswer(r, error);
+          answers.set(machine, answer);
+          checks.get(machine)?.(answer.doc?.limits);
+          checks.delete(machine);
+          if (machine === null && answer.error) { this.failed = answer.error; return; }
+          await cx.sleep(0);
+        }
+        if (!current()) return;
+        this.waiting = pending.size;
+        if (pending.has(null) || (pending.size && !preview)) { cx.notify(); continue; }
+        const docs = [{ machine: null, doc: answers.get(null).doc }];
+        const status = others.map(({ name }) => {
+          const answer = answers.get(name);
+          if (!answer) return { name, pending: true };
+          if (answer.doc) docs.push({ machine: name, doc: answer.doc });
+          return { name, ok: Boolean(answer.doc), error: answer.error };
+        });
+        await this.showCollection(cx, scan, docs, status, tRun);
       }
-      if (failed) { this.failed = failed; return; }
-      const tParse = Date.now();
-      const now = Date.now();
-      const data = prepare(docs, now, rules, prices);
-      await cx.sleep(0);
-      if (!this.active()) return;
-      // One view per agent with a weekly limit; the colors are claimed by the limit most in
-      // danger first, then by the others' top projects: those that ate a point or more of it
-      // (a limit at 1% would otherwise take colors from the range's biggest projects).
-      // Copilot's limit is its month.
-      const weeks = {};
-      for (const id of QUOTA_AGENT_IDS) {
-        if (on.includes(id) && (data[id] || id === "claude")) weeks[id] = weekView(data, now, id);
-      }
-      const quotas = docs[0].doc.quotas ?? [];
-      const imports = importedViews(data, quotas, prefs, now);
-      const online = prefs.copilotOnline && on.includes("copilot")
-        ? docs.filter(({ doc }) => doc.limits?.copilotOnline)
-          .map(({ doc, machine }) => ({ ...doc.limits.copilotOnline, machine })) : [];
-      const accounts = onlineViews(data.copilot, online, prefs, now);
-      await cx.sleep(0);
-      if (!this.active()) return;
-      const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, windowOf(w), now) })));
-      const claims = [];
-      for (const { w } of order) {
-        const tops = w.none ? w.top : w.pts.filter(([, v]) => v >= 1).slice(0, TOP).map(([k]) => k);
-        for (const k of tops) if (!claims.includes(k) && claims.length < COLORS) claims.push(k);
-      }
-      const ranges = {};
-      for (const r of RANGES) {
-        ranges[r.id] = rangeView(data, r.id, null, now, claims);
-        await cx.sleep(0);
-        if (!this.active()) return;
-      }
-      const year = yearView(data, now);
-      const tReduce = Date.now();
-      // The projects any part names, and nothing of the rows: the snapshot stays small.
-      const used = new Set(claims);
-      for (const w of Object.values(weeks)) { for (const k of w.top) used.add(k); for (const [k] of w.pts ?? []) used.add(k); }
-      for (const r of Object.values(ranges)) { for (const p of r.projects) used.add(p.key); for (const s of r.biggest) used.add(s.p); }
-      const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, Object.keys(weeks)) : null;
-      for (const b of Object.values(burn ?? {})) for (const x of b.rows) used.add(x.p);
-      const projects = {};
-      for (const k of used) if (data.projects[k]) projects[k] = data.projects[k];
-      // `took`: how long this collection's steps took, and the slowest draw since the dialog
-      // opened, in ms. Only read by people.
-      const took = { run: tRun - t0, parse: tParse - tRun, reduce: tReduce - tParse, rows: data.rows.length, render: this.drawMost };
-      const lx = data.codex;
-      // `agents`: the agents that were on (usage-agents.js), so the next open shows no other's.
-      const snap = {
-        v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, agents: on, rules: rulesSig(rules, prices), weeks, claims,
-        quotas, quotasAt: docs[0].doc.quotasAt, imports, online, scanAt: t0, cacheAt: docs[0].doc.cacheAt, accounts, links: prefs.links, claudeInstalled: docs[0].doc.claudeInstalled === true,
-        codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
-        ranges, year, projects, machines: status,
-        blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
-      };
-      if (!current()) return;
-      this.data = data;
-      this.localTz = data.tz;
-      this.cache = new Map(RANGES.map((r) => [`${r.id}|`, ranges[r.id]]));
-      this.pending.clear();
-      this.snap = snap;
-      this.version++;
-      this.shapes.clear();
-      this.memo = null;
-      this.linkSig = null;
-      this.rising(cx);
-      this.lastCollect = Date.now();
-      publishLimits(snap);
-      // The models it saw, for Agent Usage settings to list.
-      const models = seenList(data.models);
-      if (JSON.stringify(models) !== JSON.stringify(seenList(shared(SEEN)))) setShared(SEEN, models);
-      took.size = JSON.stringify(snap).length;
-      await this.save(snap);
     } catch (e) {
       this.failed = String(e?.message ?? e).split("\n")[0];
     } finally {
+      scan?.stop();
+      if (scan && !scan.current()) this.triedAgents = null;
+      // A cancelled or failed preview cannot serve as a completed refresh.
+      if (this.partial) {
+        this.partial = false;
+        this.snap = this.data = null;
+        this.memo = null;
+        this.version++;
+      }
+      this.scan = null;
+      this.waiting = 0;
       this.busy = false;
       if (this.active()) {
-        for (const finish of checks.values()) finish(null);
+        if (scan) for (const finish of scan.checks.values()) finish(null);
         cx.notify();
       }
     }
+  }
+
+  matches(enabled, prefs) {
+    return this.snap && JSON.stringify(this.snap.links ?? {}) === JSON.stringify(prefs.links)
+      && (this.snap.agents ?? AGENT_IDS).join() === enabled.join();
+  }
+
+  async showCollection(cx, scan, docs, status, tRun) {
+    const { current, on, prefs, rules, prices, withDevcontainers, t0 } = scan;
+    const now = Date.now();
+    const data = prepare(docs, now, rules, prices);
+    await cx.sleep(0);
+    if (!current()) return;
+    // One view per agent with a weekly limit; the colors are claimed by the limit most in
+    // danger first, then by the others' top projects: those that ate a point or more of it
+    // (a limit at 1% would otherwise take colors from the range's biggest projects).
+    // Copilot's limit is its month.
+    const weeks = {};
+    for (const id of QUOTA_AGENT_IDS) {
+      if (on.includes(id) && (data[id] || id === "claude")) weeks[id] = weekView(data, now, id);
+    }
+    const quotas = docs[0].doc.quotas ?? [];
+    const imports = importedViews(data, quotas, prefs, now);
+    const online = prefs.copilotOnline && on.includes("copilot")
+      ? docs.filter(({ doc }) => doc.limits?.copilotOnline)
+        .map(({ doc, machine }) => ({ ...doc.limits.copilotOnline, machine })) : [];
+    const accounts = onlineViews(data.copilot, online, prefs, now);
+    await cx.sleep(0);
+    if (!current()) return;
+    const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, windowOf(w), now) })));
+    const claims = [];
+    for (const { w } of order) {
+      const tops = w.none ? w.top : w.pts.filter(([, v]) => v >= 1).slice(0, TOP).map(([k]) => k);
+      for (const k of tops) if (!claims.includes(k) && claims.length < COLORS) claims.push(k);
+    }
+    const ranges = {};
+    for (const r of RANGES) {
+      ranges[r.id] = rangeView(data, r.id, null, now, claims);
+      await cx.sleep(0);
+      if (!current()) return;
+    }
+    const year = yearView(data, now);
+    const tReduce = Date.now();
+    // The projects any part names, and nothing of the rows: the snapshot stays small.
+    const used = new Set(claims);
+    for (const w of Object.values(weeks)) { for (const k of w.top) used.add(k); for (const [k] of w.pts ?? []) used.add(k); }
+    for (const r of Object.values(ranges)) { for (const p of r.projects) used.add(p.key); for (const s of r.biggest) used.add(s.p); }
+    const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, Object.keys(weeks)) : null;
+    for (const b of Object.values(burn ?? {})) for (const x of b.rows) used.add(x.p);
+    const projects = {};
+    for (const k of used) if (data.projects[k]) projects[k] = data.projects[k];
+    // `took`: how long this collection's steps took, and the slowest draw since the dialog
+    // opened, in ms. Only read by people.
+    const took = { run: tRun - t0, parse: now - tRun, reduce: tReduce - now, rows: data.rows.length, render: this.drawMost };
+    const lx = data.codex;
+    // `agents`: the agents that were on (usage-agents.js), so the next open shows no other's.
+    const snap = {
+      v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, agents: on, rules: rulesSig(rules, prices), weeks, claims,
+      quotas, quotasAt: docs[0].doc.quotasAt, imports, online, scanAt: t0, cacheAt: docs[0].doc.cacheAt, accounts, links: prefs.links, claudeInstalled: docs[0].doc.claudeInstalled === true,
+      codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
+      ranges, year, projects, machines: status,
+      blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
+    };
+    if (!current()) return;
+    this.partial = status.some(m => m.pending);
+    this.data = data;
+    this.localTz = data.tz;
+    this.cache = new Map(RANGES.map((r) => [`${r.id}|`, ranges[r.id]]));
+    this.pending.clear();
+    this.snap = snap;
+    this.version++;
+    this.shapes.clear();
+    this.memo = null;
+    this.linkSig = null;
+    this.rising(cx);
+    if (this.partial) { cx.notify(); return; }
+    this.lastCollect = Date.now();
+    publishLimits(snap);
+    // The models it saw, for Agent Usage settings to list.
+    const models = seenList(data.models);
+    if (JSON.stringify(models) !== JSON.stringify(seenList(shared(SEEN)))) setShared(SEEN, models);
+    took.size = JSON.stringify(snap).length;
+    await this.save(snap);
   }
 
   // An agent switch, rule or price changed while the dialog was open. Collect under the new
@@ -648,7 +740,15 @@ export default class Usage extends View {
     if (sig !== this.rulesSeen) { this.rulesSeen = sig; this.rulesTried = null; }
     const retryRules = this.snap && (this.snap.rules ?? "[]") !== sig && this.rulesTried !== sig;
     const selection = currentKey(enabled);
-    if (this.busy || (!retryRules && this.triedAgents === selection)) return;
+    if (this.busy) {
+      // Wake a read stranded on an old selection, outside the draw.
+      const scan = this.scan;
+      if (scan && (selection !== scan.selection || sig !== scan.sig)) {
+        cx.spawn(async task => { await task.sleep(0); scan.cancel(); });
+      }
+      return;
+    }
+    if (!retryRules && this.triedAgents === selection) return;
     this.triedAgents = selection;
     this.rulesTried = sig;
     cx.spawn(async (cx) => { await cx.sleep(0); await this.collect(cx); });
@@ -815,7 +915,7 @@ export default class Usage extends View {
     if (f[id]) delete f[id]; else f[id] = true;
     this.folds = f;
     cx.notify();
-    if (!this.snap || checking()) return;
+    if (!this.snap || this.partial || checking()) return;
     this.snap = { ...this.snap, folds: f };
     const snap = this.snap;
     cx.spawn(async () => { await this.save(snap); });
@@ -985,7 +1085,9 @@ export default class Usage extends View {
       .hover((st) => st.bg(t.hover).text_color(t.foreground))
       .on_click(() => this.flipNames())
       .child(hidden ? "Show names" : "Hide names"));
-    el.child(div().text_size(LABEL).text_color(t.muted).child(s ? `updated ${ago(s.at, now)}` : this.busy ? "reading…" : ""))
+    const progress = this.waiting ? `waiting for ${this.waiting} ${this.waiting === 1 ? "machine" : "machines"}…` : "";
+    const age = s ? `updated ${ago(s.at, now)}` : this.busy ? "reading…" : "";
+    el.child(div().text_size(LABEL).text_color(t.muted).child(this.partial ? `Partial · ${progress || "updating…"}` : progress || age))
       .child(h_flex().id("usage-refresh").tab_index(0).role("button").focus(s => s.border_1().border_color(t.accent)).gap(5).items_center().px(5).py(3).ml(-8).rounded(4).cursor_pointer().text_color(t.muted)
         .hover((st) => st.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => cx.spawn(async (cx) => this.collect(cx)))
@@ -1668,7 +1770,7 @@ export default class Usage extends View {
         .child(div().child("at API prices")));
     }
     if (!hb && !hp) {
-      const away = (this.snap?.machines ?? []).filter((m) => !m.ok).map((m) => this.machineName(m.name));
+      const away = (this.snap?.machines ?? []).filter((m) => !m.pending && !m.ok).map((m) => this.machineName(m.name));
       if (away.length) line.child(div().text_size(LABEL).text_color(t.dim).child(`without ${away.join(", ")}`));
     }
     return line;
@@ -1984,6 +2086,10 @@ export default class Usage extends View {
     return el;
   }
 
+  dockerWarnings() {
+    return Object.entries(this.snap?.docker ?? {}).filter(([, v]) => v !== "ok" && v !== "absent");
+  }
+
   // The machines, each with its dev containers and plugin evals (foldable), and the subagents'
   // share. `pinned`: under the models, never scrolling; else a column of its own.
   machines(t, rv, pinned) {
@@ -2030,13 +2136,13 @@ export default class Usage extends View {
       if (seen.has(st.name)) continue;
       el.child(h_flex().flex_none().h(ROW_H).gap(10).pl(CHILD).items_center().text_size(BODY)
         .child(div().flex_1().truncate().font_semibold().child(this.machineName(st.name)))
-        .child(div().text_color(t.dim).child(st.ok ? "idle" : "unreachable")));
+        .child(div().text_color(t.dim).child(st.pending ? "reading…" : st.ok ? "idle" : "unreachable")));
     }
     // Docker or OrbStack did not answer: no dev container was read there. One line each, the
     // whole error on hover: pinned under the models (three columns), a wrapped error took the
     // column's height and left the models list none (Docker Desktop's error on Windows, which
     // names its pipe, was five lines there).
-    const docker = Object.entries(this.snap.docker ?? {}).filter(([, v]) => v !== "ok" && v !== "absent");
+    const docker = this.dockerWarnings();
     docker.forEach(([m, v], i) => {
       const said = `${this.machineName(m)}: ${v === "timeout" ? "Docker did not answer" : `Docker failed: ${v}`}`;
       el.child(div().id(`usage-docker-${i}`).flex_none().min_w(0).truncate().text_size(LABEL).text_color(t.dim).mt(2).tooltip(said).child(said));
@@ -2247,7 +2353,7 @@ export default class Usage extends View {
   // columns. When everything fits, the charts get what the lower columns leave over their least;
   // when it doesn't, the charts fill the first screen with the zone "will it last" and the rest
   // scrolls.
-  fit() {
+  fit(rv) {
     const W = this.dims?.width ?? 1280, H = this.dims?.height ?? 1040;
     const clamp = (v, a, b) => Math.max(a, Math.min(b, Math.round(v)));
     const n = this.rulerRows(W - 2 * PAD).length;
@@ -2281,6 +2387,14 @@ export default class Usage extends View {
     } else {
       chart = clamp(H - one - 6, CHART_MIN, CHART_MAX - 20);
       lower = LOWER_MIN;
+    }
+    // With four remote rows the minimum height still leaves four rows for
+    // Models. Let the body grow to keep that space for larger machine lists.
+    if (three) {
+      const boxes = (rv?.machines ?? []).filter(m => m.box !== null && !this.folds[`machine:${m.m || "here"}`]);
+      const warnings = this.dockerWarnings();
+      const extra = (this.snap?.machines?.length ?? 0) + boxes.length + warnings.length + (warnings.length ? 1 : 0);
+      lower = Math.max(lower, LOWER_MIN + (extra - 4) * ROW_H);
     }
     return { W, H, stackNotes, headlineH, wide: W >= wideAt, three, yearOne, pitch, earlierW, chart, lower, burn };
   }
@@ -2359,7 +2473,7 @@ export default class Usage extends View {
     // Totals combine agents. While their selection changes, show just the individual
     // readings we already have until the collector returns that selection's totals.
     const prefs = quotaPrefs(shared);
-    const matching = this.snap && JSON.stringify(this.snap.links ?? {}) === JSON.stringify(prefs.links) && (this.snap.agents ?? AGENT_IDS).join() === enabled.join();
+    const matching = this.matches(enabled, prefs);
     if (!matching && (this.snap || shared(DASHBOARD_LIMITS))) {
       const limits = shared(DASHBOARD_LIMITS) ?? {};
       const value = id => enabled.includes(id) ? limits[id] : null;
@@ -2375,7 +2489,7 @@ export default class Usage extends View {
     const rv = this.snap ? this.ensure(cx) : null;
     this.colors = this.palette(rv ?? this.snap?.ranges?.[this.range]);
     const range = RANGES.find((r) => r.id === this.range);
-    const lay = this.fit();
+    const lay = this.fit(rv);
     // Zone one: will it last.
     if (lay.headlineH) body.child(this.headline(t, lay));
     body.child(this.rulers(t));
