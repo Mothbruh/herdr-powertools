@@ -101,7 +101,7 @@ The extension only observes quota fields already present in responses. It makes 
 | Refresh the widget or compact dialog, or let them poll every five minutes while Herdr is active | This computer only |
 | Open Power Tools Settings | No check. Settings displays the latest results. |
 
-The switch shows permission. The text below the provider shows the outcome for each machine. A check with no completion report changes to **Check interrupted** after 2½ minutes. If a check fails, you may still see an older reading and the time of the last success. Check that the CLI is installed and signed in on the named machine, then press `r` on the dashboard to retry.
+The switch shows permission. The text below the provider shows the outcome for each machine. A check with no completion report changes to **Check interrupted** after 2½ minutes. This includes a remote check left unfinished when the local scan fails. If a check fails, you may still see an older reading and the time of the last success. Check that the CLI is installed and signed in on the named machine, then press `r` on the dashboard to retry.
 
 Turn off **Check online** to prevent new checks. A running command may finish. Turning off the agent in **Collection** pauses checks and keeps the permission for later.
 
@@ -227,7 +227,7 @@ Tokens include input, output, cache writes and cache reads. Claude Code and Open
 
 On the first scan, the dashboard shows local figures as soon as they are ready and adds other machines as they reply. **Partial** means the totals can still change. Look under **Machines** to see which ones are still reading. If this computer fails to answer within 120 seconds, use **Try again**.
 
-On refresh, the previous complete figures stay visible until the scan finishes. If those figures no longer match your agent selection, the dashboard shows partial results as on the first scan. The full dashboard refreshes every five minutes while open and Herdr is active, or every two minutes while an agent is working.
+On refresh, the previous complete figures stay visible until the scan finishes. If those figures no longer match your agent selection, the dashboard shows partial results as on the first scan. The dashboard keeps your project filter while waiting for replies and clears it if the finished scan no longer includes that project. The full dashboard refreshes every five minutes while open and Herdr is active, or every two minutes while an agent is working.
 
 ### How automatic model classification works
 

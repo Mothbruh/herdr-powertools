@@ -9,7 +9,7 @@ import * as reduce from "./reduce.js";
 import { HOUR_MS, WEEK_MS } from "./pace.js";
 import { byDanger, limitBlock, verdict, widgetRows } from "./limits.js";
 import * as rules from "./model-rules.js";
-import { beginCheck, mergeAgy, codexFiveHour, settingsSources, POLL_SOURCES, quotaPrefs, collectionKey, quotaFlags, subscriptionName, linkedViewAt } from "./subscriptions.js";
+import { beginCheck, hostName, ONLINE_CHECKS, mergeAgy, codexFiveHour, settingsSources, POLL_SOURCES, quotaPrefs, collectionKey, quotaFlags, subscriptionName, linkedViewAt } from "./subscriptions.js";
 
 const source = name => new URL(name, import.meta.url);
 const dashboard = "agent-usage.limits";
@@ -260,7 +260,7 @@ test("a fast mode round trip invalidates remote preparation and pending full res
 
 // Let the test deliver each reply and fire the dashboard deadline independently
 // of exec's timeout. No wall clock waits or real machines.
-function dashboardScan(names, state = {}, readTextFile = async () => "collector") {
+function dashboardScan(names, state = {}, { readTextFile = async () => "collector", clock = Date } = {}) {
   const { cx, settle } = events();
   const calls = [], saved = [], published = [], timers = new Set();
   cx.timer.after = (ms, fire) => {
@@ -276,7 +276,7 @@ function dashboardScan(names, state = {}, readTextFile = async () => "collector"
   const mod = view(source("main.js"), { ...panel, ...reduce, ...rules, seenList: rules.seen, byDanger, limitBlock,
     shared, setShared: (key, value) => { state[key] = value; }, checking: () => false,
     appHome: () => "/fixture", machines: () => names.map(name => ({ name, layout: "ready" })),
-    exec, runRemote, beginCheck, readTextFile, publishLimits: s => published.push(s) });
+    exec, runRemote, beginCheck, readTextFile, Date: clock, publishLimits: s => published.push(s) });
   Object.assign(mod, { version: 0, pending: new Set(), shapes: new Map(), folds: {}, save: async s => saved.push(s) });
   const expire = () => {
     assert.equal(timers.size, 1);
@@ -288,10 +288,10 @@ function dashboardScan(names, state = {}, readTextFile = async () => "collector"
 }
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
-function usage(tokens) {
+function usage(tokens, project = "/demo/code/app", agent = "claude") {
   const d = new Date();
   const day = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-");
-  const rows = [{ agent: "claude", project: "/demo/app", model: "claude", d: day, in: tokens }];
+  const rows = [{ agent, project, model: agent, d: day, in: tokens }];
   return { code: 0, stdout: JSON.stringify({ rows }) };
 }
 
@@ -395,7 +395,7 @@ test("changing agents wakes a stalled collection and discards the preview", asyn
 test("the deadline includes reading the remote script and a late read cannot start a copy", async () => {
   let release;
   const script = new Promise(resolve => { release = resolve; });
-  const { mod, cx, calls, saved, expire } = dashboardScan(["slow"], {}, () => script);
+  const { mod, cx, calls, saved, expire } = dashboardScan(["slow"], {}, { readTextFile: () => script });
   const job = mod.collect(cx);
   calls[0].resolve(usage(42));
   await turn();
@@ -437,4 +437,87 @@ test("eight remote machines leave room for the Models list in the three-column d
   assert.equal(mod.fit(rv).lower, lower + 4 * 20);
   mod.dims.width = 880;
   assert.equal(mod.fit().lower, lower);
+});
+
+test("moving the wall clock cannot expire a scan before its timer or revive it afterwards", async () => {
+  let now = Date.now();
+  class Clock extends Date { static now() { return now; } }
+  const { mod, cx, calls, expire } = dashboardScan(["fast", "slow"], {}, { clock: Clock });
+  const job = mod.collect(cx);
+  await turn();
+  now += 180_000;
+  calls[1].resolve(usage(20));
+  calls[0].resolve(usage(10));
+  await turn();
+  assert.equal(mod.snap?.ranges.week.T, 30);
+  now -= 360_000;
+  expire();
+  calls[2].resolve(usage(100));
+  await job;
+  assert.equal(mod.snap.ranges.week.T, 30);
+  assert.match(mod.snap.machines[1].error, /timed out/);
+});
+
+test("local failure leaves an unfinished remote check interrupted and preserves its last success", async () => {
+  const provider = { id: "agy", name: "Agy", key: "agent-usage.agyQuotaNetwork" };
+  const success = Date.now() - 60_000;
+  const state = { [provider.key]: true, [ONLINE_CHECKS]: [{ id: provider.id, host: "slow", ok: true, success, started: success }] };
+  const { mod, cx, calls, shared } = dashboardScan(["slow", "fast"], state);
+  const quota = { code: 0, stdout: JSON.stringify({ rows: [], limits: { agy: { at: Date.now() } } }) };
+  const job = mod.collect(cx);
+  await turn();
+  const [local, slow, fast] = calls;
+  local.resolve({ code: 1, stderr: "local error" });
+  fast.resolve(quota);
+  await job;
+  assert.equal(state[ONLINE_CHECKS].find(c => c.host === "fast").ok, true);
+  assert.equal(mod.failed, "local error");
+  const remote = () => state[ONLINE_CHECKS].find(c => c.host === "slow");
+  assert.equal(remote().success, success);
+  const { checkStatus } = functionsFrom(source("settings-subscriptions.js"), { shared, hostName, ONLINE_CHECKS }, ["checkStatus"]);
+  assert.match(checkStatus(provider, true, false, remote().started + 150_000), /slow · Check interrupted.*last success/);
+  const retry = mod.collect(cx);
+  await turn();
+  slow.resolve(quota);
+  await turn();
+  assert.equal(remote().ok, undefined);
+  assert.equal(remote().success, success);
+  const [retryLocal, retrySlow, retryFast] = calls.slice(3);
+  retryLocal.resolve(usage(10));
+  retrySlow.resolve({ code: 127, stderr: "node: not found" });
+  retryFast.resolve(quota);
+  await retry;
+  assert.equal(remote().ok, false);
+});
+
+test("a replacement scan keeps a preview filter until the final reply settles its project", async () => {
+  for (const present of [false, true]) {
+    const state = {};
+    const { mod, cx, settle, shared, calls } = dashboardScan(["box", "slow"], state);
+    mod.range = "week";
+    const job = mod.collect(cx);
+    await turn();
+    calls[0].resolve(usage(10));
+    calls[1].resolve(usage(20));
+    await turn();
+    const key = mod.snap.ranges.week.projects.find(p => p.T === 20).key;
+    mod.toggle(key, cx);
+    state["agent-usage.claude"] = false;
+    mod.followSettings(cx, agentsOn(shared));
+    await settle();
+    await job;
+    const retry = mod.collect(cx);
+    await turn();
+    calls[3].resolve(usage(30, "/demo/code/new", "codex"));
+    calls[5].resolve(usage(40, "/demo/code/new", "codex"));
+    await turn();
+    assert.equal(mod.partial, true);
+    assert.equal(mod.filter, key);
+    calls[4].resolve(usage(50, present ? "/demo/code/app" : "/demo/code/new", "codex"));
+    await retry;
+    assert.equal(mod.filter, present ? key : null);
+    mod.ensure(cx);
+    await settle();
+    assert.equal(mod.ensure(cx).T, present ? 50 : 120);
+  }
 });

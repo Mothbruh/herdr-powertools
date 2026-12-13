@@ -284,10 +284,10 @@ function startCollection(cx, view) {
   let wake, script;
   // All machines start together. One timer bounds each outstanding read, including
   // the shared script read, every copy step and the final run. exec can outlive it.
-  const expired = () => Date.now() - t0 >= COLLECT_TIMEOUT;
+  // Only the timer expires reads. Wall-clock adjustments must not discard replies.
   const finish = (machine, r, error) => {
     if (!pending.delete(machine)) return;
-    ready.push({ machine, r, error: expired() ? COLLECT_EXPIRED : error });
+    ready.push({ machine, r, error });
     wake?.();
     wake = null;
   };
@@ -295,7 +295,7 @@ function startCollection(cx, view) {
     for (const m of pending) finish(m, null, COLLECT_EXPIRED);
   });
   const read = async machine => {
-    const live = () => pending.has(machine) && !expired() && current();
+    const live = () => pending.has(machine) && current();
     try {
       let r;
       if (machine === null) {
@@ -329,6 +329,9 @@ function startCollection(cx, view) {
       wake = script = null;
       ready.length = 0;
       answers.clear();
+      // Leave unanswered checks without a result. Settings marks them interrupted
+      // at its own deadline and preserves the last successful reading.
+      checks.clear();
     },
   };
 }
@@ -611,13 +614,14 @@ export default class Usage extends View {
           answers.set(machine, answer);
           checks.get(machine)?.(answer.doc?.limits);
           checks.delete(machine);
-          if (machine === null && answer.error) { this.failed = answer.error; return; }
           await cx.sleep(0);
         }
         if (!current()) return;
+        const local = answers.get(null);
+        if (local?.error) { this.failed = local.error; return; }
         this.waiting = pending.size;
-        if (pending.has(null) || (pending.size && !preview)) { cx.notify(); continue; }
-        const docs = [{ machine: null, doc: answers.get(null).doc }];
+        if (!local || (pending.size && !preview)) { cx.notify(); continue; }
+        const docs = [{ machine: null, doc: local.doc }];
         const status = others.map(({ name }) => {
           const answer = answers.get(name);
           if (!answer) return { name, pending: true };
@@ -641,10 +645,7 @@ export default class Usage extends View {
       this.scan = null;
       this.waiting = 0;
       this.busy = false;
-      if (this.active()) {
-        if (scan) for (const finish of scan.checks.values()) finish(null);
-        cx.notify();
-      }
+      if (this.active()) cx.notify();
     }
   }
 
@@ -711,6 +712,11 @@ export default class Usage extends View {
     };
     if (!current()) return;
     this.partial = status.some(m => m.pending);
+    // A pending machine may still supply the filtered project.
+    if (!this.partial && this.filter && !projects[this.filter]) {
+      this.filter = null;
+      this.hoverBar = null;
+    }
     this.data = data;
     this.localTz = data.tz;
     this.cache = new Map(RANGES.map((r) => [`${r.id}|`, ranges[r.id]]));
