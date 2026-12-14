@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Containers",
+  "overlay": { "kind": "dialog", "width": 760, "height": 460 },
+  "palette": [
+    { "title": "Containers", "command": "mod.open", "args": { "name": "containers" }, "group": "Containers", "words": "docker orbstack running shell logs stop" }
+  ]
+}

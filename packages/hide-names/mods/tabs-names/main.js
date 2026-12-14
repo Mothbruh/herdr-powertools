@@ -59,7 +59,8 @@ function savedPanels() {
 // and with only its icon (a 28 px square, as the row's other buttons), so the squeeze makes room for
 // Power Tools' extra buttons. The labels show only with Toolbar labels on in Power Tools Settings
 // (shared `tabs-names.toolbarLabels`, off unless true).
-const TOOL_WIDTH = { editor: 71, files: 64, search: 78, git: 54, changes: 86 };
+// This fork's change: more side panels, Linear issues, Containers and Pull requests (the `linear-issues` and `containers` mods).
+const TOOL_WIDTH = { editor: 71, files: 64, search: 78, git: 54, changes: 86, linear: 70, containers: 100, prs: 58 };
 const TOOL_ICON_WIDTH = 28;
 const TOOLBAR_LABELS = "tabs-names.toolbarLabels";
 const EDITOR_GAP = 4;
@@ -96,6 +97,9 @@ export default class Tabs extends View {
       for (;;) {
         const command = await nextCommand();
         if (command === "toggle-git") this.togglePanel("git", cx);
+        else if (command === "toggle-linear") this.togglePanel("linear", cx);
+        else if (command === "toggle-containers") this.togglePanel("containers", cx);
+        else if (command === "toggle-prs") this.togglePanel("prs", cx);
         else if (this.hasEditor && (command === "toggle-editor" || command === "open-editor")) this.editorAction(focused()?.tab, command);
       }
     });
@@ -390,6 +394,9 @@ export default class Tabs extends View {
     // and Editor (with File Editor installed and a tab selected) toggles a pane left of Files.
     const search = findNode(body, "search")?.content?.mod === "project-search";
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
+    const linear = findNode(body, "linear")?.content?.mod === "linear-issues";
+    const containers = findNode(body, "containers")?.content?.mod === "containers";
+    const prs = findNode(body, "prs")?.content?.mod === "pr-list";
     const editor = Boolean(this.hasEditor && selected);
     const editorOpen = editor && allPanes.some(p => p.tab === selected && p.mod === "file-editor");
     const tools = [
@@ -397,6 +404,9 @@ export default class Tabs extends View {
       enabled.includes("files") && "files",
       search && "search",
       enabled.includes("changes") && (git ? "git" : "changes"),
+      linear && "linear",
+      containers && "containers",
+      prs && "prs",
     ].filter(Boolean);
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
@@ -507,7 +517,8 @@ export default class Tabs extends View {
     const rect = PathBuilder.fill().move_to("0%", "0%").line_to("100%", "0%").line_to("100%", "100%").line_to("0%", "100%").close().build();
     const fade = side => div().absolute().top(0).h_full().w(36).when(side === "left", el => el.left(0)).when(side === "right", el => el.right(0))
       .child(globalThis.window.paint_path(rect, Background.linear_gradient(side === "left" ? 270 : 90, `${t.chrome}00`, t.chrome)).absolute().top(0).left(0).size_full());
-    this.syncPanel(space, panel, body, enabled, cx);
+    // The added panels come back on a space switch as Files and Git do.
+    this.syncPanel(space, panel, body, [...enabled, ...(linear ? ["linear"] : []), ...(containers ? ["containers"] : []), ...(prs ? ["prs"] : [])], cx);
     // names: Editor toggles a pane, while Files, Search and Git switch the side panel through togglePanel().
     const toolButton = (id, label, icon, on, click, tip) => h_flex().id(id).h(28).flex_none().items_center().rounded(7)
       .when(panelLabels, el => el.px(9).gap(6)).when(!panelLabels, el => el.w(TOOL_ICON_WIDTH).justify_center())
@@ -576,6 +587,9 @@ export default class Tabs extends View {
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && search, el => el.child(panelButton("search", "Search", "mods/workspace-chrome/search.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")))
+        .when(panelIcons && linear, el => el.child(panelButton("linear", "Linear", "mods/workspace-chrome/circle-check.svg")))
+        .when(panelIcons && containers, el => el.child(panelButton("containers", "Containers", "mods/workspace-chrome/server.svg")))
+        .when(panelIcons && prs, el => el.child(panelButton("prs", "PRs", "mods/workspace-chrome/git-compare.svg")))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))

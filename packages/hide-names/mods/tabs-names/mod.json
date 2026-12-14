@@ -4,5 +4,25 @@
   "cloned_from": {
     "name": "sheet-tabs",
     "version": "0.1.19"
-  }
+  },
+  "palette": [
+    {
+      "title": "Toggle Linear issues panel",
+      "command": "tabs-names.toggle-linear",
+      "group": "Panels",
+      "words": "tickets"
+    },
+    {
+      "title": "Toggle Containers panel",
+      "command": "tabs-names.toggle-containers",
+      "group": "Panels",
+      "words": "docker orbstack"
+    },
+    {
+      "title": "Toggle Pull requests panel",
+      "command": "tabs-names.toggle-prs",
+      "group": "Panels",
+      "words": "prs reviews github"
+    }
+  ]
 }

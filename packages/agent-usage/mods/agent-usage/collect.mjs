@@ -1043,6 +1043,36 @@ function agySteps(file) {
   return steps;
 }
 
+// This fork's addition: agy's transcripts carry no cost, so one is estimated from Google's list
+// prices, USD per 1M tokens: [input, cached input, output]. Read 2026-12-12 from the Gemini API
+// pricing page (Standard, paid tier; ai.google.dev/gemini-api/docs/pricing). An account billed
+// through Vertex AI may pay other rates. Thinking tokens count as output. A model not listed has
+// no price and stays without a cost. To update: edit this table and say when it was read.
+const AGY_Y2027 = Date.UTC(2027, 0, 1);
+const agyFlash = ts => (ts < AGY_Y2027 ? [0.75, 0.075, 3.75] : [1.50, 0.15, 7.50]); // doubles on 2027-01-01
+const AGY_PRICES = {
+  'gemini-4-neon': () => [3.00, 0.15, 15.00],
+  'gemini-4-argon': () => [4.00, 0.20, 20.00],
+  'gemini-4-carbon': () => [4.00, 0.20, 20.00],
+  'gemini-4-hydrogen': () => [1.50, 0.075, 7.50],
+  'gemini-3.8-flash': agyFlash,
+  'gemini-3.6-flash': agyFlash,
+  // By the size of the prompt: up to 200K tokens, and over. A day's total is priced at the lower rate.
+  'gemini-3.1-pro': (ts, prompt) => (prompt <= 200_000 ? [2.00, 0.20, 12.00] : [4.00, 0.40, 18.00]),
+};
+// "gemini-4-neon-high" and "Gemini 4 Neon (High)" → "gemini-4-neon"
+function agyPriceKey(name) {
+  return String(name ?? '').toLowerCase().replace(/\s*\((x?high|medium|low|max)\)\s*$/, '')
+    .replace(/-(x?high|medium|low|max)$/, '').trim().replace(/\s+/g, '-');
+}
+// An estimate in USD, or null without a price. `prompt` is one reply's prompt size; null for a day's total.
+function agyCost(m, ts, prompt = (m.in || 0) + (m.cr || 0)) {
+  const k = agyPriceKey(m.model);
+  if (!Object.prototype.hasOwnProperty.call(AGY_PRICES, k)) return null;
+  const p = AGY_PRICES[k](ts, prompt ?? 0);
+  return ((m.in || 0) * p[0] + (m.cr || 0) * p[1] + (m.out || 0) * p[2]) / 1e6;
+}
+
 // Project and parentage can change when SQLite becomes available. Keep each
 // conversation's daily totals by model before assigning either of those labels.
 const agyDayKey = r => r.d + SEP + r.model;
@@ -2321,6 +2351,7 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode = 
       // Codex's rows are priced when the document is printed; its recent cost is priced here.
       const rc = cost ?? (base.agent === 'codex' ? codexCost(m.model, m) : null);
       x.n60 += n; x.tok60 += tokSum(m); if (rc !== null) x.cost60 += rc;
+      if (rc !== null && base.agent === 'agy') x.est = true;
       if (m.pr != null) x.pr60 += m.pr;
       if (m.aiu != null) x.aiu60 = round6((x.aiu60 ?? 0) + m.aiu);
       if (m.ts > now - RECENT_SHORT_MS) { x.n15 += n; if (rc !== null) x.cost15 += rc; if (m.pr != null) x.pr15 += m.pr; }
@@ -2505,22 +2536,24 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode = 
     // Keep an already settled day even if its transcript disappears while
     // other conversations are still reported by the hour.
     for (const [key, row] of s.days ?? []) {
-      if (row.d < hourlyFrom || s.savedDays?.has(key)) addRow(base, { ...row, count: row.n, sub: s.sub }, null, s.id, base, row.d, null);
+      if (row.d < hourlyFrom || s.savedDays?.has(key)) addRow(base, { ...row, count: row.n, sub: s.sub }, agyCost(row, Date.parse(`${row.d}T12:00:00`), null), s.id, base, row.d, null);
     }
     const steps = s.steps;
     if (!steps?.size) continue;
     const use = new Map();
-    let first = Infinity, last = -Infinity, tok = 0;
+    let first = Infinity, last = -Infinity, tok = 0, spent = null;
     for (const m of steps.values()) {
       m.sub = s.sub;
-      add(base, m, null, s.id, base, s);
-      used(use, m, null);
+      const c = agyCost(m, m.ts);
+      if (c !== null) spent = (spent ?? 0) + c;
+      add(base, m, c, s.id, base, s);
+      used(use, m, c);
       first = Math.min(first, m.ts);
       last = Math.max(last, m.ts);
       tok += tokSum(m);
     }
-    tops.push({ ...base, title: s.title, sessionId: s.id, first, last, n: steps.size, tok, cost: null,
-      model: dominantModel(use), sub: s.sub ? 1 : 0, models: useOut(use) });
+    tops.push({ ...base, title: s.title, sessionId: s.id, first, last, n: steps.size, tok, cost: spent === null ? null : round6(spent),
+      ...(spent !== null && { est: true }), model: dominantModel(use), sub: s.sub ? 1 : 0, models: useOut(use) });
   }
 
   // A reply counts in its own folder. Its daily session counts in the root's folder at that
@@ -2670,7 +2703,8 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode = 
     }
   }
 
-  const outRows = [...rows.values()].map((r) => ({ ...r, cost: r.cost === null ? null : round6(r.cost) }));
+  // Agy's costs are this collector's estimates (AGY_PRICES), marked as such for the dashboard.
+  const outRows = [...rows.values()].map((r) => ({ ...r, cost: r.cost === null ? null : round6(r.cost), ...(r.agent === 'agy' && r.cost !== null && { est: true }) }));
   const outSess = [...sessRows.values()].map(({ ids, ...r }) => ({ ...r, n: ids.size }));
   const topFrom = now - TOP_DAYS * 86400000;
   const top = tops.filter((x) => x.last >= topFrom).sort((a, b) => b.tok - a.tok || (a.sessionId < b.sessionId ? -1 : 1)).slice(0, TOP_MOST);

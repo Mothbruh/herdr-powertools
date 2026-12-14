@@ -48,3 +48,11 @@ This repository also includes the icons of Material Icon Theme
 - packages/file-explorer/mods/file-explorer/icons/*.svg are unmodified copies of its icons, and
   packages/file-explorer/mods/file-explorer/icons/map.js is generated from its manifest. Its license
   is in packages/file-explorer/mods/file-explorer/icons/LICENSE.
+
+This fork adds packages/pull-requests/mods/pr-feed, which is derived from the top bar
+("squirrel-topbar") of Dopamine Squirrel in PostHog's Herdr packs
+(https://github.com/PostHog/herdr), Copyright (c) 2026 PostHog Inc., used under the
+MIT License. Its license is in packages/pull-requests/mods/pr-feed/LICENSE.
+
+The colors of team/themes/noctis-*.json come from the Noctis theme for Visual Studio Code
+(https://github.com/liviuschera/noctis), MIT License, Copyright (c) 2018 Liviu Schera.

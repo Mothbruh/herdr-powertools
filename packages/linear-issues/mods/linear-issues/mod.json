@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Linear issues",
+  "palette": [
+    {
+      "title": "Refresh Linear issues",
+      "command": "linear-issues.refresh",
+      "group": "Linear",
+      "words": "tickets reload"
+    }
+  ]
+}

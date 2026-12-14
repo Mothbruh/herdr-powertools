@@ -1,5 +1,7 @@
 # Herdr Power Tools
 
+> **This is a fork.** It adds pull request, Linear and container side panels, estimated Gemini costs in the usage widget, an nvim editor, a layout and themes. See [team/README.md](team/README.md); install with `python3 team/install.py`. Everything below is upstream's README.
+
 ## Stay close to the code while agents write it.
 
 Power Tools adds an editor, project search and Git review to [Herdr](https://herdr.dev), so you can stop switching to VS Code to see what the agents did. Install the whole workspace or pick the tools you need.
