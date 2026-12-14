@@ -8,14 +8,20 @@
 // such pane a tab: the next issue asked for (shared `linear-issues.open`) replaces what it shows.
 // The arrow at the right of a row opens Linear in the browser.
 //
+// The pane also writes: a click on the issue's status lists the team's statuses, and a click on one
+// moves the issue there; the box at the bottom adds a comment. The + in the list's header opens the
+// pane as a form for a new issue (team, title, description, assigned to you unless unticked).
+//
 // The API key is a Linear personal key: $LINEAR_API_KEY from the user's environment, else the
 // file ~/.config/herdr-app/linear-api-key (or ~/.config/orchestra/linear-api-key) holding the key alone. Only the shell below reads it:
 // it goes to curl on stdin, never in a command line.
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
+import { h_flex, v_flex, TextView, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { exec, run, spaces, panes, focused, props, shared, setShared, theme, appHome, nextCommand, checking } from "herdr";
 
-const MOD = "linear-issues", OPEN = `${MOD}.open`, FOLDED = `${MOD}.folded`;
+const MOD = "linear-issues", OPEN = `${MOD}.open`, FOLDED = `${MOD}.folded`, TEAM = `${MOD}.team`;
+// The id the pane is given to show the new-issue form instead of an issue.
+const NEW = "new";
 
 const KEY_FILE = `${appHome()}/linear-api-key`;
 const EVERY_MS = 5 * 60 * 1000;
@@ -31,11 +37,18 @@ header = "Authorization: $key"
 EOF
 `;
 const ISSUE = `query($id: String!) { issue(id: $id) {
-  identifier title url priority description updatedAt createdAt
-  state { name type color } assignee { displayName } creator { displayName } project { name } cycle { number name }
+  id identifier title url priority description updatedAt createdAt
+  team { key states { nodes { id name type color position } } }
+  state { id name type color } assignee { displayName } creator { displayName } project { name } cycle { number name }
   labels { nodes { name } } parent { identifier title }
   children { nodes { identifier title state { name type color } } }
   comments(first: 100) { nodes { body createdAt user { displayName } } } } }`;
+// Every team the API key can reach, and which of them you are a member of. Linear lets you file an issue
+// in any team you can see, so all of them are offered, yours first.
+const TEAMS = "{ viewer { id teams(first: 250) { nodes { id } } } teams(first: 250) { nodes { id key name retiredAt } } }";
+const MOVE = "mutation($id: String!, $s: String!) { issueUpdate(id: $id, input: { stateId: $s }) { success } }";
+const COMMENT = "mutation($i: String!, $b: String!) { commentCreate(input: { issueId: $i, body: $b }) { success } }";
+const CREATE = "mutation($i: IssueCreateInput!) { issueCreate(input: $i) { success issue { identifier } } }";
 // Asks Linear; returns the `data` of the answer or throws what went wrong ("nokey": no API key).
 async function ask(query, variables = {}) {
   const r = await exec("sh", ["-c", FETCH, "sh", KEY_FILE, JSON.stringify({ query, variables })], { timeout: 30000 });
@@ -76,7 +89,16 @@ export default class LinearIssues extends View {
   init(_props, cx) {
     // As a pane (props { tab, issue }): one issue in full. As the sidebar block: the list.
     this.tab = props()?.tab ?? null;
-    if (this.tab) { this.id = props()?.issue ?? null; this.seen = shared(OPEN)?.tab === this.tab ? shared(OPEN).at : null; if (!checking()) cx.spawn((cx) => this.loadIssue(cx)); return; }
+    if (this.tab) {
+      this.id = props()?.issue ?? null; this.seen = shared(OPEN)?.tab === this.tab ? shared(OPEN).at : null;
+      this.busy = null; this.sendError = null; this.pickState = false;
+      this.teams = null; this.viewer = null; this.team = shared(TEAM) ?? null; this.mine = true;
+      this.comment = TextareaState.new({ placeholder: "Write a comment (Markdown)", rows: 3 });
+      this.title = InputState.new({ placeholder: "Title" });
+      this.desc = TextareaState.new({ placeholder: "Description (Markdown, optional)", rows: 10 });
+      if (!checking()) cx.spawn((cx) => this.loadIssue(cx));
+      return;
+    }
     this.issues = null;
     this.error = null;
     this.loading = false;
@@ -97,9 +119,70 @@ export default class LinearIssues extends View {
     this.loading = false; cx.notify();
   }
 
+  async loadTeams(cx) {
+    this.loading = true; cx.notify();
+    try {
+      const d = await ask(TEAMS);
+      this.viewer = d?.viewer?.id ?? null;
+      const mine = new Set((d?.viewer?.teams?.nodes ?? []).map((x) => x.id));
+      this.teams = (d?.teams?.nodes ?? []).filter((x) => !x.retiredAt).map((x) => ({ ...x, mine: mine.has(x.id) }))
+        .sort((a, b) => (b.mine - a.mine) || a.key.localeCompare(b.key));
+      if (!this.teams.some((x) => x.id === this.team)) this.team = this.teams.length === 1 ? this.teams[0].id : null;
+      this.error = null;
+    } catch (e) { this.error = String(e?.message ?? e).slice(0, 200); }
+    this.loading = false; cx.notify();
+  }
+
+  // Changes something in Linear, then reads the issue again and has the list refresh. `work` throws on failure.
+  async send(what, cx, work) {
+    if (this.busy) return false;
+    this.busy = what; this.sendError = null; cx.notify();
+    try { await work(); }
+    catch (e) { this.sendError = String(e?.message ?? e).slice(0, 200); this.busy = null; cx.notify(); return false; }
+    this.busy = null;
+    run(`${MOD}.refresh`);
+    return true;
+  }
+
+  async move(state, cx) {
+    const p = this.issue;
+    this.pickState = false;
+    if (!p || state.id === p.state.id) { cx.notify(); return; }
+    if (await this.send("state", cx, async () => { const d = await ask(MOVE, { id: p.id, s: state.id }); if (!d?.issueUpdate?.success) throw new Error("Linear did not move the issue"); }))
+      await this.loadIssue(cx);
+  }
+
+  async addComment(cx) {
+    const p = this.issue, body = this.comment.value().trim();
+    if (!p) return;
+    if (!body) { this.sendError = "Write the comment first."; cx.notify(); return; }
+    if (await this.send("comment", cx, async () => { const d = await ask(COMMENT, { i: p.id, b: body }); if (!d?.commentCreate?.success) throw new Error("Linear did not save the comment"); })) {
+      this.comment.set_value("");
+      await this.loadIssue(cx);
+    }
+  }
+
+  async create(cx) {
+    const title = this.title.value().trim(), description = this.desc.value().trim();
+    if (!this.team) { this.sendError = "Pick a team."; cx.notify(); return; }
+    if (!title) { this.sendError = "Give it a title."; cx.notify(); return; }
+    let made = null;
+    const ok = await this.send("create", cx, async () => {
+      const d = await ask(CREATE, { i: { teamId: this.team, title, ...(description ? { description } : {}), ...(this.mine && this.viewer ? { assigneeId: this.viewer } : {}) } });
+      made = d?.issueCreate?.issue?.identifier ?? null;
+      if (!d?.issueCreate?.success || !made) throw new Error("Linear did not create the issue");
+    });
+    if (!ok) return;
+    setShared(TEAM, this.team);
+    this.title.set_value(""); this.desc.set_value("");
+    setShared(OPEN, { tab: this.tab, id: made, at: Date.now() });      // show what was made, in this same pane
+    cx.notify();
+  }
+
   async loadIssue(cx) {
     const id = this.id;
     if (!id) return;
+    if (id === NEW) return this.loadTeams(cx);
     this.loading = true; cx.notify();
     try { const d = await ask(ISSUE, { id }); if (this.id === id) { this.issue = d?.issue ?? null; this.error = this.issue ? null : `${id} was not found`; } }
     catch (e) { if (this.id === id) this.error = String(e?.message ?? e).slice(0, 200); }
@@ -112,15 +195,23 @@ export default class LinearIssues extends View {
     // Another issue was asked for in this tab. Begun in the draw, so it waits one step.
     if (o && o.tab === this.tab && o.at !== this.seen) {
       this.seen = o.at;
-      if (o.id !== this.id) { this.id = o.id; this.issue = null; this.error = null; cx.spawn(async (cx) => { await cx.sleep(1); await this.loadIssue(cx); }); }
+      if (o.id !== this.id) {
+        this.id = o.id; this.issue = null; this.error = null; this.sendError = null; this.pickState = false;
+        cx.spawn(async (cx) => { await cx.sleep(1); this.comment.set_value(""); await this.loadIssue(cx); });
+      }
     }
-    const p = this.issue, space = spaceOf(this.id ?? "");
+    const fresh = this.id === NEW;
+    const p = fresh ? null : this.issue, space = fresh ? null : spaceOf(this.id ?? "");
     const button = (id, label, tip, act) => div().id(id).flex_none().h(22).px(7).flex().items_center().rounded(4).text_size(11).text_color(t.muted).cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(act).child(label);
     const close = () => { const here = panes().filter((x) => x.tab === this.tab), me = here.find((x) => x.mod === MOD); if (me && here.length > 1) run("pane.close", { pane: me.pane }); };
     const head = h_flex().flex_none().h(32).px(12).gap(8).items_center().border_b(1).border_color(t.border)
-      .child(div().flex_none().text_size(12).font_semibold().text_color(t.accent).child(this.id ?? "Linear"))
-      .when(Boolean(p), (el) => el.child(dot(p.state)).child(div().flex_none().text_size(11.5).text_color(t.muted).child(p.state.name))
+      .child(div().flex_none().text_size(12).font_semibold().text_color(t.accent).child(fresh ? "New issue" : this.id ?? "Linear"))
+      .when(Boolean(p), (el) => el.child(h_flex().id("state").flex_none().h(22).px(6).gap(6).items_center().rounded(4).cursor_pointer()
+          .when(this.pickState, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).tooltip("Move to another status")
+          .on_click((_e, cx) => { this.pickState = !this.pickState; cx.notify(); })
+          .child(dot(p.state)).child(div().text_size(11.5).text_color(t.muted).child(this.busy === "state" ? "Moving…" : p.state.name))
+          .child(div().text_size(9).text_color(t.dim).child(this.pickState ? "▴" : "▾")))
         .when(Boolean(PRIORITY[p.priority]), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(`· ${PRIORITY[p.priority]}`))))
       .child(div().flex_1())
       .when(Boolean(space), (el) => el.child(button("to-space", "Go to space", `Show the ${space.name} space`, () => run("space.select", { id: space.id }))))
@@ -151,7 +242,53 @@ export default class LinearIssues extends View {
             .child(div().mb(4).text_size(11).text_color(t.muted).child(`${c.user?.displayName ?? "Someone"}  ·  ${ago(c.createdAt)}`))
             .child(md(`comment-${p.identifier}-${i}`, c.body ?? ""))));
       });
-    return v_flex().id("linear-issue").size_full().min_h(0).bg(t.background).child(head).child(body);
+    const field = (el) => el.w_full().px(8).py(6).rounded(5).border(1).border_color(t.input ?? t.border).bg(t.background).text_size(12.5).text_color(t.foreground);
+    const solid = (id, text, tip, act, off) => div().id(id).flex_none().h(26).px(10).flex().items_center().rounded(5).border(1).border_color(off ? t.border : t.accent)
+      .text_size(11.5).text_color(off ? t.dim : t.accent).when(!off, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(act)).tooltip(tip).child(text);
+    const note = () => div().flex_1().min_w(0).truncate().text_size(11).text_color(this.sendError ? t.ansi1 : t.dim).child(this.sendError ?? "Saved to Linear as you.");
+
+    // The form for a new issue.
+    if (fresh) {
+      const teams = this.teams ?? [];
+      const form = v_flex().id("new-issue").flex_1().min_h(0).overflow_y_scrollbar().px(16).py(14).gap(8).text_size(13).text_color(t.foreground)
+        .when(Boolean(this.error), (el) => el.child(div().text_size(12).text_color(t.ansi1).child(this.error === "nokey" ? "No Linear API key" : this.error)))
+        .when(!this.teams && !this.error, (el) => el.child(div().text_size(12).text_color(t.dim).child("Loading teams…")))
+        .when(teams.length > 0, (el) => el
+          .child(div().text_size(11).font_semibold().text_color(t.dim).child("TEAM"))
+          .child(h_flex().flex_wrap().gap(6).children(teams.map((x) => div().id(`team-${x.key}`).flex_none().h(22).px(8).flex().items_center().rounded(4).border(1)
+            .border_color(this.team === x.id ? t.accent : t.border).text_size(11.5).text_color(this.team === x.id ? t.accent : t.muted).cursor_pointer()
+            .hover((s) => s.bg(t.hover)).tooltip(x.mine ? `${x.name} (your team)` : x.name).on_click((_e, cx) => { this.team = x.id; this.sendError = null; cx.notify(); })
+            .child(x.mine ? `${x.key} ·` : x.key))))
+          // A Linear API key can be limited to some teams when it is made: then only those are listed here.
+          .child(div().text_size(11).text_color(t.dim).child(`${teams.length} team${teams.length === 1 ? "" : "s"} this API key can reach; yours are marked with a dot. `
+            + "A team is missing? The key was made for selected teams: make one with access to all teams in Linear (Settings › Security & access) and put it in the key file."))
+          .child(div().mt(8).text_size(11).font_semibold().text_color(t.dim).child("TITLE"))
+          .child(field(Input.new(this.title).h(30)))
+          .child(div().mt(8).text_size(11).font_semibold().text_color(t.dim).child("DESCRIPTION"))
+          .child(field(Textarea.new(this.desc)))
+          .child(h_flex().id("mine").mt(4).gap(8).items_center().cursor_pointer().on_click((_e, cx) => { this.mine = !this.mine; cx.notify(); })
+            .child(div().size(14).rounded(3).border(1).border_color(this.mine ? t.accent : t.input ?? t.border).when(this.mine, (el) => el.bg(t.accent)))
+            .child(div().text_size(12).text_color(t.muted).child("Assign to me")))
+          .child(h_flex().mt(8).gap(8).items_center()
+            .child(solid("create", this.busy === "create" ? "Creating…" : "Create issue", "Create this issue in Linear", (_e, cx) => this.create(cx), Boolean(this.busy)))
+            .child(note())));
+      return v_flex().id("linear-issue").size_full().min_h(0).bg(t.background).child(head).child(form);
+    }
+
+    // The statuses of the issue's team, in board order, shown after a click on the status in the head.
+    const states = (p?.team?.states?.nodes ?? []).slice().sort((a, b) => (ORDER[a.type] ?? (a.type === "completed" ? 4 : 5)) - (ORDER[b.type] ?? (b.type === "completed" ? 4 : 5)) || a.position - b.position);
+    const picker = h_flex().flex_none().flex_wrap().px(12).py(8).gap(6).border_b(1).border_color(t.border).bg(t.chrome)
+      .children(states.map((x) => h_flex().id(`to-${x.id}`).flex_none().h(22).px(8).gap(6).items_center().rounded(4).border(1)
+        .border_color(x.id === p.state.id ? t.accent : t.border).cursor_pointer().hover((s) => s.bg(t.hover))
+        .tooltip(x.id === p.state.id ? "The current status" : `Move ${p.identifier} to ${x.name}`).on_click((_e, cx) => this.move(x, cx))
+        .child(dot(x)).child(div().text_size(11.5).text_color(x.id === p.state.id ? t.foreground : t.muted).child(x.name))));
+    const foot = v_flex().flex_none().px(12).py(8).gap(6).border_t(1).border_color(t.border).bg(t.chrome)
+      .child(field(Textarea.new(this.comment)))
+      .child(h_flex().gap(8).items_center()
+        .child(solid("send-comment", this.busy === "comment" ? "Sending…" : "Comment", "Add this comment to the issue", (_e, cx) => this.addComment(cx), Boolean(this.busy)))
+        .child(note()));
+    return v_flex().id("linear-issue").size_full().min_h(0).bg(t.background).child(head)
+      .when(Boolean(p) && this.pickState, (el) => el.child(picker)).child(body).when(Boolean(p), (el) => el.child(foot));
   }
 
   render(cx) {
@@ -175,6 +312,8 @@ export default class LinearIssues extends View {
     return v_flex().id("linear").size_full().min_h(0).bg(t.chrome)
       .child(h_flex().flex_none().h(28).px(14).gap(6).items_center().text_size(11).text_color(t.dim)
         .child(div().flex_1().child(this.issues ? `Linear (${list.length})` : "Linear"))
+        .child(div().id("linear-new").px(5).rounded(4).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("New issue").on_click(() => showIssue(NEW)).child("+"))
         .child(div().id("linear-refresh").px(4).rounded(4).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Refresh").on_click((_e, cx) => this.load(cx)).child(this.loading ? "…" : "↻")))
       .child(v_flex().id("linear-list").flex_1().min_h(0).overflow_y_scrollbar()

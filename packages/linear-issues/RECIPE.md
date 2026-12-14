@@ -10,6 +10,8 @@ A **Linear** button in the tab bar opens a side panel with the issues assigned t
 
 - The list refreshes every 5 minutes. A row's arrow opens Linear in the browser.
 - The pane offers "Go to space" when a space is named after the ticket.
+- In the pane, click the status to list the team's statuses and click one to move the issue. The box at the bottom adds a comment.
+- The **+** in the list's header opens a form for a new issue: team, title, description, assigned to you unless unticked.
 
 ## Watch out
 
